@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .faults import STAGES, FaultGate
@@ -80,6 +82,33 @@ def _handoff_dict(h: Handoff) -> dict[str, Any]:
         "cutoff_lsn": h.cutoff_lsn,
         "reason": h.reason,
     }
+
+
+_STREAM_CHUNK = 64 * 1024
+
+
+def _stream_json_array(prefix: str, bodies: Any, suffix: str) -> Iterator[bytes]:
+    """把大型 JSON 数组分块输出。
+
+    记录帧体已在 WAL 里是最终 JSON，逐条从磁盘读出后直接拼接写出，
+    缓冲区上限为一个 chunk，内存占用与返回条数无关；生成器不持有存储锁，
+    慢客户端只拖住自己的响应流，不影响追加与下一次接管。
+    """
+    buf = [prefix.encode("utf-8")]
+    size = len(prefix)
+    first = True
+    for body in bodies:
+        if not first:
+            buf.append(b",")
+            size += 1
+        first = False
+        buf.append(body)
+        size += len(body)
+        if size >= _STREAM_CHUNK:
+            yield b"".join(buf)
+            buf, size = [], 0
+    buf.append(suffix.encode("utf-8"))
+    yield b"".join(buf)
 
 
 # ----------------------------------------------------------------- 路由
@@ -182,19 +211,21 @@ async def append_log(
 
 
 @app.post("/takeover")
-def takeover(req: TakeoverRequest) -> dict[str, Any]:
-    """备库申请接管。任期匹配才成功，返回新任期与重放截止位置。"""
-    latest = store.latest_handoff()
-    current = store.current_term
+def takeover(req: TakeoverRequest) -> Any:
+    """备库申请接管。任期匹配才成功，返回新任期与重放截止位置。
 
-    if req.term != current:
+    响应 JSON 结构与之前一致（``replay`` 是同一个数组）；区别在于
+    ``replay`` 按 cutoff 逐条流式输出，不先在内存里物化整段历史。
+    """
+    handoff, new_or_current, latest = store.compare_and_record_handoff(req.term)
+    if handoff is None:
         raise HTTPException(
             status_code=409,
             detail={
                 "error": "term_conflict",
                 "detail": "接管冲突：备库看到的任期已过期，集群已产生更新任期",
                 "supplied_term": req.term,
-                "current_term": current,
+                "current_term": new_or_current,
                 "durable_lsn": store.durable_index,
                 "latest_handoff": _handoff_dict(latest) if latest else None,
             },
@@ -202,18 +233,26 @@ def takeover(req: TakeoverRequest) -> dict[str, Any]:
 
     # 截止位置 = 当前全部 durable 记录；挂在回执前的记录早已 fsync，天然包含在内；
     # 挂在落盘前的记录从未进入 WAL，无需也无法等待 —— 接管不被旧写拖住。
-    handoff = store.bump_term_and_record_handoff(from_term=req.term)
-    return {
-        "status": "leader_transferred",
-        "new_term": handoff.term,
-        "from_term": handoff.from_term,
-        "cutoff_lsn": handoff.cutoff_lsn,
-        "replay": [
-            {"index": e.index, "lsn": e.lsn, "term": e.term, "payload": e.payload}
-            for e in store.read_entries(1, handoff.cutoff_lsn)
-        ],
-        "candidate": req.candidate,
-    }
+    # replay 严格按本次交接冻结的 cutoff 重放，之后的追加不会进入本响应。
+    prefix = (
+        '{"status":"leader_transferred",'
+        f'"new_term":{handoff.term},'
+        f'"from_term":{handoff.from_term},'
+        f'"cutoff_lsn":{handoff.cutoff_lsn},'
+        '"replay":['
+    )
+    suffix = (
+        '],"candidate":'
+        + json.dumps(req.candidate, ensure_ascii=False)
+        + "}"
+    )
+    if handoff.cutoff_lsn == 0:
+        body: Any = ((prefix + suffix).encode("utf-8"),)
+    else:
+        body = _stream_json_array(
+            prefix, store.iter_range_raw(1, handoff.cutoff_lsn), suffix
+        )
+    return StreamingResponse(body, media_type="application/json")
 
 
 @app.get("/handoff/latest")
@@ -238,18 +277,27 @@ def list_handoffs() -> dict[str, Any]:
 def read_log(
     from_lsn: int = Query(default=1, ge=1, alias="from"),
     to_lsn: Optional[int] = Query(default=None, ge=1, alias="to"),
-) -> dict[str, Any]:
-    """按 LSN 闭区间读回已落盘日志（备库重放/读旧日志用）。"""
-    entries = store.read_entries(from_lsn, to_lsn)
-    return {
-        "from_lsn": from_lsn,
-        "to_lsn": to_lsn,
-        "entries": [
-            {"index": e.index, "lsn": e.lsn, "term": e.term, "payload": e.payload}
-            for e in entries
-        ],
-        "durable_lsn": store.durable_index,
-    }
+) -> Any:
+    """按 LSN 闭区间流式读回已落盘日志（备库补拉/读旧日志用）。
+
+    区间边界与 ``durable_lsn`` 都在取数开始时冻结：响应里的记录与尾位
+    不会因为读取过程中的新追加而变化。记录逐条按磁盘索引定位读取，
+    内存与返回条数无关；解析首条记录不需要额外扫描 WAL 帧。
+    """
+    total, start, stop = store.range_snapshot(from_lsn, to_lsn)
+    prefix = (
+        f'{{"from_lsn":{from_lsn},"to_lsn":'
+        f'{json.dumps(to_lsn)},'
+        '"entries":['
+    )
+    suffix = f'],"durable_lsn":{total}}}'
+    if start > stop:
+        body: Any = ((prefix + suffix).encode("utf-8"),)
+    else:
+        body = _stream_json_array(
+            prefix, store.iter_range_raw(start, stop), suffix
+        )
+    return StreamingResponse(body, media_type="application/json")
 
 
 # ------------------------------------------------------------- 故障注入 API

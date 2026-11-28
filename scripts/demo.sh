@@ -65,4 +65,8 @@ echo "旧任期追加 HTTP $c（期望409）"; [ "$c" = "409" ]
 say "11. 历史交接位置不可变（两次 handoff 的 cutoff 分别是 2 和 3）"
 curl -sS "$B/handoffs" | python3 -m json.tool
 
+say "12. 长日志补拉 + 慢读 + 接管（流式区间读，内存不随条数增长）"
+BASE_URL="$B" python3 "$(dirname "$0")/demo_long_log.py" \
+  --base "$B" --entries "${DEMO_ENTRIES:-1000}" --payload-size 512
+
 say "演练完成。可用 docker compose restart 后再查 /handoff/latest 验证重启恢复。"
